@@ -160,8 +160,8 @@ All other parameters (thresholds, bind skip, HAAE pacing, quality scaling) are a
 ## Build from Source
 
 ```bash
-git clone --recursive https://github.com/isygold/Vegas-Private.git
-cd Vegas-Private
+git clone --recursive https://github.com/isygold/Vegas.git
+cd Vegas
 
 # Android cross-build (requires NDK r26+ and Meson 0.58+)
 meson setup --cross-file build-android-aarch64.txt \
