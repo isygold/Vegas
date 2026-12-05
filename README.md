@@ -4,12 +4,12 @@
 
 # 🎰 VEGAS Sarek — Adreno-Optimized DXVK-Sarek Port
 
-[![Stars](https://img.shields.io/github/stars/isygold/Vegas-Private?style=social)](https://github.com/isygold/Vegas-Private)
+[![Stars](https://img.shields.io/github/stars/isygold/Vegas?style=social)](https://github.com/isygold/Vegas)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%24?logo=github&style=social)](https://github.com/sponsors/isygold)
 
 A lightweight port of select **VEGAS** optimizations to **DXVK-Sarek**, purpose-built for **Adreno 610‑class GPUs** running under Star Emulator / Winlator on Android.
 
-This branch (`1.11.1`) contains the complete source code — self-contained, no patching required. Build artifacts are published on the [releases page](https://github.com/isygold/Vegas-Private/releases).
+This branch (`1.11.1`) contains the complete source code — self-contained, no patching required. Build artifacts are published on the [releases page](https://github.com/isygold/Vegas/releases).
 
 ---
 
@@ -139,9 +139,9 @@ Use at your own risk on non-Adreno hardware. Feedback and issue reports are welc
 Download the **VEGAS-prefixed** `.wcp` package from the [vegas-releases page](https://github.com/isygold/vegas-releases/releases) and import it as type **VEGAS**, or install via the emulator directly in the **VEGAS+DXVK wrapper** configuration.
 
 ### Other emulators (WinNative, GameHub, BBoxHub, Winlator forks, etc.)
-Download the **DXVK-prefixed** `.wcp` package from the [Vegas-Private page](https://github.com/isygold/Vegas-Private/releases) and import it as type **DXVK**. This works with any emulator that supports standard DXVK WCP packages.
+Download the **DXVK-prefixed** `.wcp` package from the [Vegas page](https://github.com/isygold/Vegas/releases) and import it as type **DXVK**. This works with any emulator that supports standard DXVK WCP packages.
 
-> [Vegas-Private](https://github.com/isygold/Vegas-Private) is the central repository for all VEGAS releases, build structures, and source code. Both `.wcp` variants (VEGAS-type and DXVK-type) are published there for each release.
+> [Vegas](https://github.com/isygold/Vegas) is the central repository for all VEGAS releases, build structures, and source code. Both `.wcp` variants (VEGAS-type and DXVK-type) are published there for each release.
 
 ---
 
@@ -197,7 +197,7 @@ See the [upstream DXVK README](https://github.com/doitsujin/dxvk) for the full l
 
 ## 📥 Downloads
 
-Pre-built releases are published on the **[releases page](https://github.com/isygold/Vegas-Private/releases)** of this repository.
+Pre-built releases are published on the **[releases page](https://github.com/isygold/Vegas/releases)** of this repository.
 
 ---
 
