@@ -11,7 +11,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/isygold/vegas-releases?style=flat-square)](https://github.com/isygold/vegas-releases/releases/latest)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%24?logo=github&style=flat-square)](https://github.com/sponsors/isygold/card)
 
-📖 **[Wiki (user guide)](https://github.com/isygold/vegas-releases/wiki)** · **[Wiki (dev guide)](https://github.com/isygold/Vegas-Private/wiki)**
+📖 **[Wiki (user guide)](https://github.com/isygold/vegas-releases/wiki)** · **[Wiki (dev guide)](https://github.com/isygold/Vegas/wiki)**
 
 ### Stability Backport: GPLAsync + Performance Optimizations for Adreno Mobile
 
@@ -147,7 +147,7 @@ Each release provides **two** WCP packages with identical DLLs but different met
 > `dxvk.conf`) are stationed on the development repo **before** they become
 > releases. If what you need isn't attached to a release at
 > **github.com/isygold/vegas-releases**, go to
-> **github.com/isygold/Vegas-Private** — that's where every build and artifact
+> **github.com/isygold/Vegas** — that's where every build and artifact
 > lives until it's promoted to a release (Actions tab → artifact list).
 
 ### Via Star Emulator/Bannerlator
