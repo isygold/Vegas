@@ -124,17 +124,25 @@ All other parameters (thresholds, bind skip, HAAE pacing, quality scaling) are a
 ## Build from Source
 
 ```bash
-git clone --recursive https://github.com/isygold/Vegas-Private.git
-cd Vegas-Private
+git clone --recursive https://github.com/isygold/Vegas.git
+cd Vegas
 
-# Android cross-build (requires NDK r26+ and Meson 0.58+)
-meson setup --cross-file build-android-aarch64.txt \
-  --buildtype release --prefix /output/dir build
-cd build
-ninja install
+# Both architectures, the same path CI takes
+./package-release.sh <version> build --no-package --64-only
+
+# Or drive Meson directly with the bundled cross file
+meson setup --cross-file build-win64.txt --buildtype release build-win64
+ninja -C build-win64
 ```
 
-The output DLLs (`d3d9.dll`, `d3d11.dll`, `dxgi.dll`, etc.) are placed in `/output/dir/bin/`.
+The output DLLs (`d3d9.dll`, `d3d10core.dll`, `d3d11.dll`, `dxgi.dll`) are
+written into the build directory; `package-release.sh` lays them out as a
+release tarball.
+
+**There is no Android NDK cross-build in this repository.** The `.wcp` package
+for Star Emulator is produced by the `WCP Build` GitHub Actions workflow
+(Actions -> WCP Build -> Run workflow). See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the full build and pull-request process.
 
 ---
 
