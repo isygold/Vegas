@@ -176,7 +176,7 @@ for the full build and pull-request process.
 ## Credits
 
 - **Lead Developer:** isygold
-- **Base Project:** DXVK v2.7.1 by doitsujin
+- **Base Project:** DXVK by doitsujin — fork point v2.7.1, this tree rebased to v2.7.3
 - **Upstream Parent:** GPLAsync v2.7.1 by ishitatsuyuki (async pipeline compilation foundation)
 - **License:** zlib/libpng
 
