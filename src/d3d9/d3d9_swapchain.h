@@ -193,6 +193,13 @@ namespace dxvk {
     // Vegas: frame timing for metrics push
     std::chrono::steady_clock::time_point m_lastPresentTime;
 
+    // Vegas: previous GpuIdleTicks sample, for the real GPU-load sensor
+    // feeding the governor (same scheme as D3D11SwapChain). Without this
+    // the D3D9 present path never called updateRealGpuLoad(), leaving
+    // realGpuLoadEMA at 0 and the governor's "increase flushes" branch
+    // unreachable (it could only ratchet down to no-split).
+    uint64_t m_prevGpuIdleTicks = 0;
+
     // Vegas: framegen eligibility for the current frame
     bool m_needsFrameGen = false;
 

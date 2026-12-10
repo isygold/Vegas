@@ -1,6 +1,7 @@
 #include "dxvk_device.h"
 #include "dxvk_vegas.h"
 #include "dxvk_instance.h"
+#include "../util/util_env.h"
 
 namespace dxvk {
   
@@ -22,8 +23,14 @@ namespace dxvk {
     m_queues            (queues),
     m_submissionQueue   (this, queueCallback) {
 
-    // Vegas: begin session tracking (crash marker + report)
-    Vegas::beginSession();
+    // Vegas: begin session tracking (crash marker + report).
+    // Report files are gated by vegas.sessionReport (Auto = on); the
+    // governor/draw telemetry sections additionally require
+    // vegas.reportTelemetry (config) OR VEGAS_REPORT_TELEMETRY=1 (env).
+    Vegas::beginSession(
+      m_options.vegasSessionReport != Tristate::False,
+      (env::getEnvVar("VEGAS_REPORT_TELEMETRY") == "1")
+        || m_options.vegasReportTelemetry);
   }
   
   
@@ -262,8 +269,9 @@ namespace dxvk {
           VkPresentModeKHR          presentMode,
           uint64_t                  frameId,
           DxvkSubmitStatus*         status) {
-    // Vegas: per-present frame tracking for session report
-    Vegas::onPresent();
+    // Vegas: per-present frame tracking for session report. frameId == 0
+    // marks a vsync repetition (SyncInterval >= 2) — not a real frame.
+    Vegas::onPresent(frameId != 0);
 
     status->result = VK_NOT_READY;
 

@@ -786,16 +786,46 @@ namespace dxvk {
   void D3D9SwapChainEx::PresentImage(UINT SyncInterval) {
     // Vegas: per-present frame tracking + timing metrics
     if (Vegas::isEnabled()) {
-      Vegas::onPresent();  // frame counter + FPS histogram for session reports
+      // Session-report frame counting happens once per present in
+      // DxvkDevice::presentImage (via Vegas::onPresent(frameId != 0)) at the
+      // bottom of the submit path. A direct onPresent() call used to live
+      // here too — that double-counted every D3D9 frame (the report's
+      // totalFrames/avgFps ran ~2x high), because D3D9's SubmitPresent
+      // does call DxvkDevice::presentImage despite what the old
+      // CHANGES_AND_FIXES note claimed.
 
       auto now = std::chrono::steady_clock::now();
+      // First frame: m_lastPresentTime is default-initialized (epoch), which
+      // would give a multisecond delta and corrupt the governor's EMA.
+      // (D3D11 guards this; the D3D9 path did not.)
+      if (m_lastPresentTime == std::chrono::steady_clock::time_point{})
+        m_lastPresentTime = now;
       float frameTime = std::chrono::duration_cast<
         std::chrono::duration<float, std::milli>>(
           now - m_lastPresentTime).count();
       m_lastPresentTime = now;
       float gpuLoad = (frameTime > 0.001f)
         ? std::min(frameTime / 16.667f, 1.0f) : 0.0f;
+
+      // Real GPU load from GpuIdleTicks (same counter the D3D11 path feeds —
+      // without it realGpuLoadEMA stayed 0 here and the governor's
+      // "increase flushes" branch was unreachable, ratchetting
+      // targetFlushes to 1 and disabling all mid-frame TBDR splits).
+      uint64_t currIdle = m_device->getStatCounters()
+        .getCtr(DxvkStatCounter::GpuIdleTicks);
+      float realGpuLoad = 1.0f;  // default: fully busy if no prior sample
+      if (m_prevGpuIdleTicks != 0) {
+        uint64_t idleDelta = (currIdle > m_prevGpuIdleTicks)
+          ? (currIdle - m_prevGpuIdleTicks) : 0;
+        float totalUs = frameTime * 1000.0f;
+        realGpuLoad = (totalUs > idleDelta)
+          ? (totalUs - idleDelta) / totalUs
+          : 0.0f;
+      }
+      m_prevGpuIdleTicks = currIdle;
+
       Vegas::updateFrameTiming(gpuLoad, frameTime);
+      Vegas::updateRealGpuLoad(realGpuLoad, frameTime);
       Vegas::calculateThreshold();
 
       // Vegas: evaluate framegen eligibility (Tier 2/3 + headroom + ready).
@@ -803,8 +833,13 @@ namespace dxvk {
       m_needsFrameGen = Vegas::isFrameGenReady()
         && Vegas::needsFrameGen(frameTime, Vegas::getTier());
 
+      // Revive the HUD performance-state colors (was hardcoded Normal).
+      float targetFt = (Vegas::s_gov.smoothFrameTimeMs.load() > 28.0f) ? 33.333f : 16.667f;
+      VegasPerformanceState perfState =
+        Vegas::analyzePerformance(gpuLoad, frameTime, targetFt);
+
       Vegas::pushMetrics(gpuLoad, frameTime,
-        VegasPerformanceState::Normal, false, m_needsFrameGen);
+        perfState, false, m_needsFrameGen);
     }
 
     m_parent->EndFrame();
@@ -869,6 +904,15 @@ namespace dxvk {
       m_backBuffers[i]->Swap(m_backBuffers[i - 1].ptr());
 
     m_parent->m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
+
+    // Vegas: end-of-frame governor cleanup. Runs once per present, AFTER
+    // the repetition loop — it used to live at the end of SubmitPresent(),
+    // so with SyncInterval >= 2 (30 fps vsync, the common mobile setting)
+    // it ran once per repetition: the second pass zeroed previousFrameDrawCount
+    // and the rolling window, pinning the threshold to the floor for the
+    // rest of the session. (D3D11 already had this in the right place.)
+    if (Vegas::isEnabled())
+      Vegas::endOfFrameCleanup();
   }
 
 
@@ -954,10 +998,6 @@ namespace dxvk {
     });
 
     m_parent->FlushCsChunk();
-
-    // Vegas: end-of-frame governor cleanup
-    if (Vegas::isEnabled())
-      Vegas::endOfFrameCleanup();
   }
 
 

@@ -288,6 +288,11 @@ namespace dxvk {
       hr = PresentImage(SyncInterval);
     } catch (const DxvkError& e) {
       Logger::err(e.message());
+      // Vegas: keep governor bookkeeping consistent even when presentation
+      // failed mid-frame, otherwise the next visible frame starts with
+      // stale per-frame counters (shock-absorber misfire, inflated predictor).
+      if (Vegas::isEnabled())
+        Vegas::endOfFrameCleanup();
       hr = E_FAIL;
     }
 
@@ -403,8 +408,17 @@ namespace dxvk {
       m_needsFrameGen = Vegas::isFrameGenReady()
         && Vegas::needsFrameGen(frameTime, Vegas::getTier());
 
+      // Revive the HUD performance-state colors: analyzePerformance() used to
+      // never be called — every swapchain passed a hardcoded Normal, so the
+      // green/yellow/orange/red states (and getGraphColor) were dead.
+      // Anchor to the same target the governor uses (smoothFrameTimeMs is
+      // per-DLL state in this DLL's copy — the one the draws read).
+      float targetFt = (Vegas::s_gov.smoothFrameTimeMs.load() > 28.0f) ? 33.333f : 16.667f;
+      VegasPerformanceState perfState =
+        Vegas::analyzePerformance(gpuLoad, frameTime, targetFt);
+
       Vegas::pushMetrics(gpuLoad, frameTime,
-        VegasPerformanceState::Normal,
+        perfState,
         Vegas::isFsrActive(), m_needsFrameGen);
     }
 
@@ -416,8 +430,13 @@ namespace dxvk {
     for (uint32_t i = 0; i < SyncInterval || i < 1; i++) {
       SynchronizePresent();
 
-      if (!m_presenter->hasSwapChain())
+      if (!m_presenter->hasSwapChain()) {
+        // Vegas: same early-exit bookkeeping requirement as the retry loop
+        // below — run endOfFrameCleanup before bailing out.
+        if (Vegas::isEnabled())
+          Vegas::endOfFrameCleanup();
         return i ? S_OK : DXGI_STATUS_OCCLUDED;
+      }
 
       // Presentation semaphores and WSI swap chain image
       PresenterInfo info = m_presenter->info();
@@ -427,17 +446,31 @@ namespace dxvk {
 
       VkResult status = m_presenter->acquireNextImage(sync, imageIndex);
 
+      // Vegas: early exits from this loop must still run the end-of-frame
+      // governor cleanup below — skipping it (the old `return` here) let the
+      // per-frame counters accumulate across occluded frames, which
+      // mis-tuned the governor for several frames after every alt-tab.
+      bool occludedExit = false;
+
       while (status != VK_SUCCESS) {
         RecreateSwapChain();
 
-        if (!m_presenter->hasSwapChain())
-          return i ? S_OK : DXGI_STATUS_OCCLUDED;
-        
+        if (!m_presenter->hasSwapChain()) {
+          occludedExit = true;
+          break;
+        }
+
         info = m_presenter->info();
         status = m_presenter->acquireNextImage(sync, imageIndex);
 
         if (status == VK_SUBOPTIMAL_KHR)
           break;
+      }
+
+      if (occludedExit) {
+        if (Vegas::isEnabled())
+          Vegas::endOfFrameCleanup();
+        return i ? S_OK : DXGI_STATUS_OCCLUDED;
       }
 
       if (m_hdrMetadata && m_dirtyHdrMetadata) {

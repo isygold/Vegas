@@ -73,6 +73,16 @@ namespace dxvk {
     /// Equivalent to the vegas_telemetry env var.
     bool vegasTelemetry = false;
 
+    /// Session-report telemetry (false = report carries the basic session
+    /// stats only; true = also accumulate and write the governor + draw-profile
+    /// sections of vegas_<game>.report.json / .issue.md). Equivalent to the
+    /// VEGAS_REPORT_TELEMETRY=1 env var.
+    bool vegasReportTelemetry = false;
+
+    /// Session report master switch (Auto/True = write vegas_<game>.report.json
+    /// + .issue.md and the crash marker, False = no report files at all).
+    Tristate vegasSessionReport = Tristate::Auto;
+
   };
 
 }

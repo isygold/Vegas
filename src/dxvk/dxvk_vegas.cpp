@@ -8,6 +8,7 @@
 #include "star_fg_spv.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <cstring>
 #include <cctype>
@@ -36,7 +37,7 @@ namespace dxvk {
   bool     Vegas::s_bindSkipEnabled = false;
   bool     Vegas::s_useFastPath    = true;
   uint32_t Vegas::s_tier           = 0;
-  uint32_t Vegas::s_drawThreshold  = 150;
+  std::atomic<uint32_t> Vegas::s_drawThreshold{150};
   uint32_t Vegas::s_haaeThreshold  = 65;
 
   // Vulkan state — populated by initializeProfile(DxvkDevice*)
@@ -163,31 +164,40 @@ namespace dxvk {
 
   // VegasHud metrics
   float    Vegas::s_ftHistory[FT_HISTORY_SIZE] = {};
-  uint32_t Vegas::s_ftHead             = 0;
-  float    Vegas::s_lastGpuLoad        = 0.0f;
-  VegasPerformanceState Vegas::s_lastPerfState = VegasPerformanceState::Normal;
-  float    Vegas::s_lastFrameTime      = 0.0f;
-  bool     Vegas::s_fsrActive          = false;
-  bool     Vegas::s_fgActive           = false;
+  std::atomic<uint32_t> Vegas::s_ftHead{0};
+  std::atomic<float>    Vegas::s_lastGpuLoad{0.0f};
+  std::atomic<VegasPerformanceState> Vegas::s_lastPerfState{VegasPerformanceState::Normal};
+  std::atomic<float>    Vegas::s_lastFrameTime{0.0f};
+  std::atomic<bool>     Vegas::s_fsrActive{false};
+  std::atomic<bool>     Vegas::s_fgActive{false};
 
   // Session report state
   bool           Vegas::s_sessionActive     = false;
-  bool           Vegas::s_sessionCrashed    = false;
-  uint64_t       Vegas::s_sessionFrames     = 0;
-  uint32_t       Vegas::s_fpsHistogram[25]  = {};
-  double         Vegas::s_minFps            = 9999.0;
-  int64_t        Vegas::s_sessionStartNs    = 0;
-  int64_t        Vegas::s_lastPresentNs     = 0;
+  std::atomic<bool>     Vegas::s_sessionCrashed{false};
+  std::atomic<uint64_t> Vegas::s_sessionFrames{0};
+  std::atomic<uint32_t> Vegas::s_fpsHistogram[25] = {};
+  std::atomic<double>   Vegas::s_minFps{9999.0};
+  std::atomic<double>   Vegas::s_sessionMaxFps{0.0};
+  std::atomic<uint64_t> Vegas::s_sessionSamples{0};
+  std::atomic<int64_t>  Vegas::s_sampleTimeNs{0};
+  std::atomic<int64_t>  Vegas::s_sessionStartNs{0};
+  std::atomic<int64_t>  Vegas::s_lastPresentNs{0};
   std::string    Vegas::s_markerPath;
   std::string    Vegas::s_reportPath;
   std::string    Vegas::s_issuePath;
   std::string    Vegas::s_gameName;
 
+  // Governor/draw telemetry for the session report (gated, see header)
+  std::atomic<bool>      Vegas::s_reportTelemetry{false};
+  std::atomic<uint64_t>  Vegas::s_sessionDraws{0};
+  std::atomic<uint64_t>  Vegas::s_sessionFlushes{0};
+  std::atomic<uint32_t>  Vegas::s_maxDrawsFrame{0};
+  std::atomic<uint32_t>  Vegas::s_maxFlushesFrame{0};
+
   // Draw count histogram
   uint32_t Vegas::s_drawHistory[DRAW_HISTORY_SIZE] = {};
   float    Vegas::s_drawFtHistory[DRAW_HISTORY_SIZE] = {};
   uint32_t Vegas::s_drawHead           = 0;
-  uint32_t Vegas::s_frameDrawCount     = 0;
   uint32_t Vegas::s_dumpCounter        = 0;
   bool     Vegas::s_profileActive      = false;
 
@@ -249,6 +259,15 @@ namespace dxvk {
   // Tier 3 (high):   Adreno 690+, 7xx >= 730, 8xx+  (drawThr=2000)
   // ============================================================
   static uint32_t classifyAdrenoTier(const char* deviceName) {
+      // Only meaningful for Adreno device names. Reachable for a non-Adreno
+      // GPU only via dxvk.enableStarProfile = True (force-enable); parsing an
+      // unrelated model number there misclassifies (e.g. "Mali-G52" -> 52 ->
+      // gen 0 -> tier 1), so fall back to the mid tier instead.
+      std::string dname(deviceName ? deviceName : "");
+      for (auto& c : dname) c = std::tolower(static_cast<unsigned char>(c));
+      if (dname.find("adreno") == std::string::npos)
+        return 2;
+
       // Find first digit in device name; model# is always the
       // numeric suffix of the "Adreno NNN" token.
       const char* p = deviceName;
@@ -352,11 +371,29 @@ namespace dxvk {
 
   // ---- Constants ----
   static constexpr uint32_t MIN_TARGET_FLUSHES = 1u;
-  // Increased from 8 to 32 for TBDR-friendly batching.
-  // At targetFlushes=32 and pred=1000 → threshold=31 draws/flush.
-  // At targetFlushes=8  and pred=1000 → threshold=125 draws/flush.
-  // 31 is far more TBDR-tiler-friendly than 125.
+  // Increased from 8 to 32 for finer governor authority. The commanded
+  // batch is predicted/targetFlushes, clamped by two TBDR safety lines
+  // (see calculateThreshold):
+  //   - never split frames predicted at or below floorMinimumCap (600), and
+  //   - never command more than kMaxSplitsPerFrame flushes per frame —
+  //     8-14 flushes/frame broke Turnip text/state on Adreno 610, so the
+  //     coarsest legal batch is predicted/kMaxSplitsPerFrame regardless of
+  //     what targetFlushes asks for.
+  // At targetFlushes=8  and pred=1000: batch = max(32, 125, 125) = 125.
+  // At targetFlushes=32 and pred=1000: batch = max(32, 31, 125) = 125 — the
+  // safety line wins. At targetFlushes=2 and pred=1000: batch = 500.
+  // (The old floor-as-minimum-batch code pinned the threshold to 600 for
+  // every scene under ~1200 predicted draws, making tf=2..32 a no-op.)
   static constexpr uint32_t MAX_TARGET_FLUSHES = 32u;
+  // Split-safety lines used by calculateThreshold(). NOT the same as
+  // floorMinimumCap: that one decides whether to split at all, these decide
+  // how finely once the decision to split is made.
+  // kMaxSplitsPerFrame — hard cap on mid-frame flushes (Turnip state
+  // corruption above ~8/frame on Adreno 610, per the floorMinimumCap notes).
+  static constexpr uint32_t kMaxSplitsPerFrame = 8u;
+  // kMinSplitDraws — smallest batch the governor may command, so a
+  // mis-predicted tiny frame can't degenerate into a flush-per-draw storm.
+  static constexpr uint32_t kMinSplitDraws = 32u;
   static constexpr float    BASE_EMA_ALPHA     = 0.15f;
   static constexpr float    LAG_RATIO_THRESHOLD    = 1.4f;
   // Draw-load density thresholds (draws/ms, replaces broken gpuLoad sensor).
@@ -436,20 +473,25 @@ namespace dxvk {
 
       if (ftRatio > LAG_RATIO_THRESHOLD) {
         // Frame is lagging behind target. Determine cause from real GPU load.
-        if (gov.realGpuLoadEMA > 0.0f && gov.realGpuLoadEMA < GPU_LOAD_CPU_BOUND) {
+        // Prefer the GpuIdleTicks sensor; fall back to the frame-time
+        // estimate when the sensor was never fed (paths that don't call
+        // updateRealGpuLoad). Without the fallback the EMA==0 neutral zone
+        // made the "increase flushes" branch unreachable and targetFlushes
+        // could only ratchet down to 1 (no splits at all).
+        float load = (gov.realGpuLoadEMA > 0.0f) ? gov.realGpuLoadEMA.load() : gpuLoad;
+        if (load < GPU_LOAD_CPU_BOUND) {
           // Low GPU load (< 30%) → CPU/Wine-bound.
           // Reduce flushes aggressively to save CPU cycles.
           gov.targetFlushesPerFrame = (gov.targetFlushesPerFrame > 2u)
             ? (gov.targetFlushesPerFrame - 2u)
             : MIN_TARGET_FLUSHES;
-        } else if (gov.realGpuLoadEMA > GPU_LOAD_GPU_BOUND) {
-          // High GPU load (> 60%) → GPU bound (geometry, shaders, TBDR).
+        } else if (load > GPU_LOAD_GPU_BOUND) {
+          // High GPU load (> 55%) → GPU bound (geometry, shaders, TBDR).
           // Increase flushes for finer batching.
           if (gov.targetFlushesPerFrame < MAX_TARGET_FLUSHES)
             gov.targetFlushesPerFrame++;
         }
-        // Neutral zone (GPU_LOAD_CPU_BOUND .. GPU_LOAD_GPU_BOUND)
-        // or realGpuLoadEMA == 0 (not yet initialized):
+        // Neutral zone (GPU_LOAD_CPU_BOUND .. GPU_LOAD_GPU_BOUND):
         // leave flushes unchanged to avoid oscillation.
       } else if (ftRatio < IDLE_RATIO_THRESHOLD) {
         // Frame is ahead of target → reduce overhead
@@ -461,13 +503,13 @@ namespace dxvk {
 
     // Clamp target to safe range
     gov.targetFlushesPerFrame = std::max(MIN_TARGET_FLUSHES,
-                                std::min(MAX_TARGET_FLUSHES, gov.targetFlushesPerFrame));
+                                std::min(MAX_TARGET_FLUSHES, gov.targetFlushesPerFrame.load()));
 
     Logger::debug(str::format(
       "Vegas: updateFrameTiming ftRatio=", ftRatio,
-      " realGpuLoad=", gov.realGpuLoadEMA,
-      " drawLoadEMA=", gov.drawLoadEMA,
-      " targetFlushes=", gov.targetFlushesPerFrame));
+      " realGpuLoad=", gov.realGpuLoadEMA.load(),
+      " drawLoadEMA=", gov.drawLoadEMA.load(),
+      " targetFlushes=", gov.targetFlushesPerFrame.load()));
 
     return ftRatio;
   }
@@ -491,17 +533,47 @@ namespace dxvk {
     //}
 
     // ---- Proportional predictor ----
-    uint32_t predicted = gov.previousFrameDrawCount;
-    if (predicted == 0u) predicted = 1u;
+    uint32_t predicted = gov.previousFrameDrawCount.load();
 
-    uint32_t calcThreshold = std::max(1u, predicted / std::max(1u, gov.targetFlushesPerFrame));
+    if (predicted == 0u) {
+      // No measurement yet (first frames after device creation). Keep the
+      // baked seed threshold (tier / per-game preset) for this frame instead
+      // of deriving a batch from predicted=0 — the bake values are the
+      // governor's seed and must survive until the first frame count lands.
+      gov.drawThreshold = s_drawThreshold.load();
+      gov.atomicSplitActive = false;
+      s_drawThreshold = gov.drawThreshold.load();
+      Logger::debug(str::format(
+        "Vegas: calculateThreshold seed frame — drawThr=", s_drawThreshold.load()));
+      return;
+    }
+
+    uint32_t targetFlushes = std::max(1u, gov.targetFlushesPerFrame.load());
+
+    // Governor's wish: predicted/targetFlushes draws per flush. Two TBDR
+    // safety lines clamp it from below (never below them):
+    //   safety = predicted / kMaxSplitsPerFrame — keeping the mid-frame
+    //     flush count under the ~8/frame Adreno 610 Turnip state limit;
+    //   kMinSplitDraws — no flush-per-draw storms on mis-predicted frames.
+    // NOTE: floorMinimumCap (600) is deliberately NOT in this clamp — using
+    // it as a minimum batch made tf=2..32 indistinguishable.
+    uint32_t wish   = predicted / targetFlushes;
+    uint32_t safety = predicted / kMaxSplitsPerFrame;
+    uint32_t batch  = std::max({kMinSplitDraws, wish, safety});
 
     // ---- Dual-mode: atomic for small scenes, capped for heavy 3D ----
     // atomicSplitActive is set unconditionally so that the proportional branch
     // (predicted >= cap) doesn't leave it stale from a prior frame.
-    gov.atomicSplitActive = (gov.targetFlushesPerFrame > 1u);
-
-    if (predicted < gov.dynamicMaxBatchCap) {
+    if (predicted <= gov.floorMinimumCap) {
+      // Small scene: single submission, no mid-frame flush at all. The
+      // kMinSplitDraws floor keeps static 1-5 draw frames (pause menus)
+      // from flushing on their second draw; a prediction miss is absorbed
+      // by the shock absorber in recordDrawCall(), which snaps the
+      // threshold to the cap for the rest of the frame — one flush, not
+      // a storm.
+      gov.atomicSplitActive = false;
+      gov.drawThreshold = std::max(predicted, kMinSplitDraws);
+    } else if (predicted < gov.dynamicMaxBatchCap.load()) {
       // ---- Atomic-split ----
       // Split when the governor requests >1 flush per frame. The governor
       // already uses realGpuLoadEMA to raise/lower targetFlushes, so no
@@ -509,35 +581,29 @@ namespace dxvk {
       // Hysteresis removed: the 100ms EMA accumulation + alpha=0.3 smoothing
       // already prevents rapid toggling, and the hysteresis band was too
       // conservative for TR13 (43% split=0 during gameplay).
-      if (gov.atomicSplitActive) {
-        // Split: batch = max(floor, pred / flushes), never exceed predicted.
-        // floorMinimumCap = tile-overflow safety line (~600 on Adreno 610):
-        // prevents shouldFlush from firing on every draw when pred is small
-        // (e.g. first frame pred=1), and caps flush count well below the
-        // ~8/frame Turnip state-corruption limit. Frames <= floor never
-        // split (0 flushes); heavier frames split into floor-sized passes.
-        uint32_t split = std::max(gov.floorMinimumCap,
-                        std::max(1u, predicted / gov.targetFlushesPerFrame));
-        gov.drawThreshold = std::max(gov.floorMinimumCap, std::min(predicted, split));
+      gov.atomicSplitActive = (targetFlushes > 1u);
+      if (gov.atomicSplitActive.load()) {
+        gov.drawThreshold = std::min(predicted, batch);
       } else {
-        gov.drawThreshold = std::max(gov.floorMinimumCap, predicted);
+        gov.drawThreshold = predicted;
       }
     } else {
-      gov.drawThreshold = std::max(gov.floorMinimumCap,
-                            std::min(calcThreshold, gov.dynamicMaxBatchCap));
+      // Heavy frame beyond the calibrated cap: proportional batch, capped.
+      gov.atomicSplitActive = false;
+      gov.drawThreshold = std::min(batch, gov.dynamicMaxBatchCap.load());
     }
-    
+
     // Sync s_drawThreshold immediately so shouldFlush() reads the correct
     // threshold this frame instead of waiting for endOfFrameCleanup (1-frame lag).
-    s_drawThreshold = gov.drawThreshold;
+    s_drawThreshold = gov.drawThreshold.load();
 
     Logger::debug(str::format(
       "Vegas: calculateThreshold pred=", predicted,
-      " targetFlushes=", gov.targetFlushesPerFrame,
-      " calc=", calcThreshold,
-      " cap=", gov.dynamicMaxBatchCap,
-      " threshold=", gov.drawThreshold,
-      " atomicSplit=", gov.atomicSplitActive));
+      " targetFlushes=", targetFlushes,
+      " calc=", batch,
+      " cap=", gov.dynamicMaxBatchCap.load(),
+      " threshold=", gov.drawThreshold.load(),
+      " atomicSplit=", gov.atomicSplitActive.load()));
   }
 
   void Vegas::endOfFrameCleanup() {
@@ -580,12 +646,12 @@ namespace dxvk {
     // Removed the old shrink-on-ftRatio logic which permanently
     // locked the cap at floorMinimumCap under Wine (always-slow frames).
     uint32_t idealCap = std::max(gov.floorMinimumCap,
-        static_cast<uint32_t>(gov.rollingMaxDraws * 1.5f));
+        static_cast<uint32_t>(gov.rollingMaxDraws.load() * 1.5f));
 
-    if (idealCap > gov.dynamicMaxBatchCap) {
+    if (idealCap > gov.dynamicMaxBatchCap.load()) {
       // Grow toward idealCap at capped rate (+512/frame)
-      gov.dynamicMaxBatchCap = std::min(gov.dynamicMaxBatchCap + 512u, idealCap);
-    } else if (idealCap < gov.dynamicMaxBatchCap) {
+      gov.dynamicMaxBatchCap = std::min(gov.dynamicMaxBatchCap.load() + 512u, idealCap);
+    } else if (idealCap < gov.dynamicMaxBatchCap.load()) {
       // Decay to match lighter scenes
       gov.dynamicMaxBatchCap = idealCap;
     }
@@ -595,9 +661,9 @@ namespace dxvk {
     // If error is consistently >50%, the predictor is unreliable and atomic-split
     // should be re-evaluated.
     gov.frameCounter++;
-    if (gov.frameCounter % 60 == 0) {
-      uint32_t pred = gov.previousFrameDrawCount;
-      uint32_t actual = gov.frameDrawCount;
+    if (gov.frameCounter.load() % 60 == 0) {
+      uint32_t pred = gov.previousFrameDrawCount.load();
+      uint32_t actual = gov.frameDrawCount.load();
       uint32_t predAcc = (pred > 0)
         ? (actual > pred ? actual - pred : pred - actual) * 100 / pred
         : 0;
@@ -605,14 +671,14 @@ namespace dxvk {
         "Vegas: predError pred=", pred,
         " actual=", actual,
         " error=", predAcc, "%",
-        " split=", gov.atomicSplitActive,
-        " actualFlushes=", gov.actualFlushesThisFrame,
-        " maxPass=", gov.maxPassDraws,
-        " targetFlushes=", gov.targetFlushesPerFrame));
+        " split=", gov.atomicSplitActive.load(),
+        " actualFlushes=", gov.actualFlushesThisFrame.load(),
+        " maxPass=", gov.maxPassDraws.load(),
+        " targetFlushes=", gov.targetFlushesPerFrame.load()));
     }
 
     // ---- 5. Reset per-frame counters ----
-    gov.previousFrameDrawCount = gov.frameDrawCount;
+    gov.previousFrameDrawCount = gov.frameDrawCount.load();
     gov.frameDrawCount = 0u;
     gov.actualFlushesThisFrame = 0u;
     gov.maxPassDraws = 0u;
@@ -625,8 +691,12 @@ namespace dxvk {
     // The GpuIdleTicks counter is updated on the submission queue thread
     // only when the queue goes idle. Single-frame deltas can be zero even
     // when the GPU is partly busy, so we weight by actual frame time.
-    static uint64_t s_accIdleUs  = 0;   // accumulated idle microseconds
-    static float    s_accTimeMs  = 0.0f; // accumulated wall time
+    // thread_local: Present may run on different threads for different
+    // swapchains; shared function statics would be a data race (and the
+    // old shared statics also survived device/swapchain teardown, leaking
+    // one session's accumulation into the next).
+    static thread_local uint64_t s_accIdleUs  = 0;   // accumulated idle microseconds
+    static thread_local float    s_accTimeMs  = 0.0f; // accumulated wall time
 
     // realGpuLoad = busy/time. Compute idle fraction for accumulation.
     float idleRatio = 1.0f - std::clamp(realGpuLoad, 0.0f, 1.0f);
@@ -926,7 +996,7 @@ namespace dxvk {
       s_haaeThreshold = preset.haae[idx];
       Logger::info(str::format(
           "Vegas: Game preset=\"", preset.label,
-          "\" drawThr=", s_drawThreshold,
+          "\" drawThr=", s_drawThreshold.load(),
           " haaeThr=", s_haaeThreshold));
     }
 
@@ -934,7 +1004,7 @@ namespace dxvk {
     if (s_enabled) {
       Logger::debug(str::format(
           "Vegas: Tier ", s_tier,
-          " drawThr=", s_drawThreshold,
+          " drawThr=", s_drawThreshold.load(),
           " haaeThr=", s_haaeThreshold,
           " zeroInit=", shouldZeroInit(s_tier)));
     }
@@ -4326,7 +4396,7 @@ namespace dxvk {
     // with the immediate sync in calculateThreshold().
     if (gov.frameDrawCount >= gov.drawThreshold) {
       if (gov.drawThreshold < gov.dynamicMaxBatchCap && !gov.atomicSplitActive)
-        gov.drawThreshold = gov.dynamicMaxBatchCap;
+        gov.drawThreshold = gov.dynamicMaxBatchCap.load();
     }
   }
 
@@ -4452,69 +4522,149 @@ namespace dxvk {
     s_issuePath   = dir + "vegas-" + s_gameName + ".issue.md";
   }
 
-  void Vegas::beginSession() {
+  void Vegas::beginSession(bool reportEnabled, bool telemetryEnabled) {
     if (s_sessionActive)
       return;
 
-    buildSessionPaths();
-    s_sessionFrames   = 0;
-    s_sessionCrashed  = false;
-    s_minFps          = 9999.0;
-    std::memset(s_fpsHistogram, 0, sizeof(s_fpsHistogram));
-
-    // Detect prior crash: if marker file exists from last session,
-    // the previous session did not end cleanly.
-    std::ifstream markerCheck(s_markerPath);
-    if (markerCheck.good()) {
-      s_sessionCrashed = true;
-      Logger::info(str::format(
-          "Vegas: detected crash marker (", s_markerPath,
-          ") — previous session did not exit cleanly"));
+    if (!reportEnabled) {
+      // vegas.sessionReport = False — no marker, no report files, no
+      // session bookkeeping at all.
+      Logger::info("Vegas: session report disabled (vegas.sessionReport = False)");
+      return;
     }
-    markerCheck.close();
 
-    // Write fresh marker
+    buildSessionPaths();
+    s_sessionFrames    = 0;
+    s_sessionCrashed   = false;
+    s_minFps           = 9999.0;
+    s_sessionMaxFps    = 0.0;
+    s_sessionSamples   = 0;
+    s_sampleTimeNs     = 0;
+    s_reportTelemetry  = telemetryEnabled;
+    s_sessionDraws     = 0;
+    s_sessionFlushes   = 0;
+    s_maxDrawsFrame    = 0;
+    s_maxFlushesFrame  = 0;
+    for (auto& b : s_fpsHistogram) b.store(0, std::memory_order_relaxed);
+
+    // Current process id: a marker left by THIS pid means the device was
+    // simply re-created (not a crash); a marker from any other pid means
+    // the previous process died before cleaning up. The old code flagged
+    // every leftover marker as a crash — including one this same process
+    // had just written on a previous device creation.
+#ifdef _WIN32
+    uint32_t pid = GetCurrentProcessId();
+#else
+    uint32_t pid = static_cast<uint32_t>(getpid());
+#endif
+
+    // Detect prior crash: marker from a different pid = unclean exit.
+    {
+      std::ifstream markerCheck(s_markerPath);
+      if (markerCheck.good()) {
+        uint32_t markerPid = 0;
+        char line[64] = {};
+        markerCheck.getline(line, sizeof(line));
+        std::sscanf(line, "pid=%u", &markerPid);
+        if (markerPid != pid) {
+          s_sessionCrashed = true;
+          Logger::info(str::format(
+              "Vegas: detected crash marker (", s_markerPath,
+              ") — previous session did not exit cleanly"));
+        }
+      }
+    }
+
+    // Write fresh marker (pid + steady-clock start time)
     std::ofstream marker(s_markerPath);
     if (marker.good()) {
-      marker << "vegas-session-" << std::chrono::steady_clock::now().time_since_epoch().count();
+      marker << "pid=" << pid
+             << " start=" << std::chrono::steady_clock::now().time_since_epoch().count();
       marker.close();
     }
 
     // Start session timer
     auto now = std::chrono::steady_clock::now();
     s_sessionStartNs = now.time_since_epoch().count();
-    s_lastPresentNs  = s_sessionStartNs;
+    s_lastPresentNs  = s_sessionStartNs.load();
 
     s_sessionActive = true;
     Logger::info(str::format(
         "Vegas: session started (game=", s_gameName,
         " marker=", s_markerPath,
-        " crashed=", s_sessionCrashed ? "true" : "false"));
+        " crashed=", s_sessionCrashed.load() ? "true" : "false",
+        " reportTelemetry=", telemetryEnabled ? "true" : "false"));
   }
 
-  void Vegas::onPresent() {
+  void Vegas::onPresent(bool isRealFrame) {
     if (!s_sessionActive)
+      return;
+
+    // vsync repetitions are not frames: with SyncInterval >= 2 (30 fps — the
+    // common mobile cap) each real frame is presented more than once, and the
+    // repeats were counted as frames, inflating totalFrames/avgFps ~2x and
+    // feeding sub-millisecond "frame times" into the histogram (bogus maxFps).
+    // The device passes isRealFrame = (frameId != 0) — frameId 0 marks a
+    // repetition in every swapchain's submit path.
+    if (!isRealFrame)
       return;
 
     auto now = std::chrono::steady_clock::now();
     int64_t nowNs = now.time_since_epoch().count();
 
     // Compute instant FPS from time since last present
-    int64_t deltaNs = nowNs - s_lastPresentNs;
+    int64_t deltaNs = nowNs - s_lastPresentNs.load();
     s_lastPresentNs = nowNs;
 
-    if (deltaNs > 0) {
-      double instantFps = 1'000'000'000.0 / static_cast<double>(deltaNs);
-      if (instantFps < s_minFps)
+    // Long gaps (alt-tab, occlusion, pause menus) are not gameplay. Counting
+    // them drove minFps to ~0 and stuffed histogram bin 0, so the report's
+    // stutter numbers were meaningless after every window switch.
+    static constexpr int64_t kNotGameplayNs = 1'000'000'000;  // > 1 s: skip
+    // Real stutters still register, parked at the 2 FPS floor so a single
+    // bad frame cannot dominate the minimum.
+    static constexpr int64_t kStutterClampNs = 500'000'000;   // 0.5 s
+
+    if (deltaNs > 0 && deltaNs <= kNotGameplayNs) {
+      int64_t sampleNs = std::min(deltaNs, kStutterClampNs);
+      double instantFps = 1'000'000'000.0 / static_cast<double>(sampleNs);
+      if (instantFps < s_minFps.load())
         s_minFps = instantFps;
+      if (instantFps > s_sessionMaxFps.load())
+        s_sessionMaxFps = instantFps;
 
       // Bucket into 25-bin histogram (0-120+ FPS, 5 FPS per bin)
       uint32_t bin = static_cast<uint32_t>(instantFps / 5.0f);
       if (bin >= 25) bin = 24;
-      s_fpsHistogram[bin]++;
+      s_fpsHistogram[bin].fetch_add(1, std::memory_order_relaxed);
+
+      s_sessionSamples.fetch_add(1, std::memory_order_relaxed);
+      s_sampleTimeNs.fetch_add(sampleNs, std::memory_order_relaxed);
     }
 
-    s_sessionFrames++;
+    // Governor/draw telemetry — gated by vegas.reportTelemetry (config) OR
+    // VEGAS_REPORT_TELEMETRY=1 (env), same pattern as vegas.profileDraws.
+    // Reads the per-frame counters BEFORE endOfFrameCleanup resets them:
+    // onPresent runs inside the submit path, ahead of the swapchain's
+    // end-of-frame cleanup on every API path.
+    if (s_reportTelemetry.load(std::memory_order_relaxed)) {
+      uint32_t frameDraws = s_gov.frameDrawCount.load(std::memory_order_relaxed);
+      uint32_t frameFlushes = s_gov.actualFlushesThisFrame.load(std::memory_order_relaxed);
+
+      s_sessionDraws.fetch_add(frameDraws, std::memory_order_relaxed);
+      s_sessionFlushes.fetch_add(frameFlushes, std::memory_order_relaxed);
+
+      uint32_t prevMaxDraws = s_maxDrawsFrame.load(std::memory_order_relaxed);
+      while (frameDraws > prevMaxDraws
+          && !s_maxDrawsFrame.compare_exchange_weak(prevMaxDraws, frameDraws,
+                 std::memory_order_relaxed)) {}
+
+      uint32_t prevMaxFlushes = s_maxFlushesFrame.load(std::memory_order_relaxed);
+      while (frameFlushes > prevMaxFlushes
+          && !s_maxFlushesFrame.compare_exchange_weak(prevMaxFlushes, frameFlushes,
+                 std::memory_order_relaxed)) {}
+    }
+
+    s_sessionFrames.fetch_add(1, std::memory_order_relaxed);
   }
 
   void Vegas::endSession() {
@@ -4526,29 +4676,61 @@ namespace dxvk {
     // Compute duration and stats
     auto now = std::chrono::steady_clock::now();
     int64_t nowNs = now.time_since_epoch().count();
-    double durationSec = static_cast<double>(nowNs - s_sessionStartNs) / 1'000'000'000.0;
-    double avgFps = (durationSec > 0.001) ? static_cast<double>(s_sessionFrames) / durationSec : 0.0;
+    double durationSec = static_cast<double>(nowNs - s_sessionStartNs.load()) / 1'000'000'000.0;
 
-    // Compute 1st-percentile FPS from histogram
-    uint64_t totalCount = 0;
-    for (auto c : s_fpsHistogram) totalCount += c;
-    uint64_t p1Threshold = (totalCount > 0) ? (totalCount / 100) : 0;
-    double p1Fps = 0.0;
-    if (p1Threshold > 0) {
+    uint64_t frames   = s_sessionFrames.load();
+    uint64_t samples  = s_sessionSamples.load();
+    // (samples == sum of the histogram bins by construction — the bins and
+    // s_sessionSamples are incremented together for every accepted sample.)
+
+    // Gameplay-average FPS from the sampled frame times (excludes the
+    // wall-clock gaps the sample filter dropped). Falls back to
+    // frames/duration when nothing was sampled (e.g. a session that
+    // presented fewer frames than the not-gameplay threshold).
+    double avgFps = 0.0;
+    int64_t sampleNs = s_sampleTimeNs.load();
+    if (samples > 0 && sampleNs > 0)
+      avgFps = static_cast<double>(samples)
+             / (static_cast<double>(sampleNs) / 1'000'000'000.0);
+    else if (durationSec > 0.001)
+      avgFps = static_cast<double>(frames) / durationSec;
+
+    double minFps = (samples > 0) ? s_minFps.load() : 0.0;
+    double maxFps = (samples > 0) ? s_sessionMaxFps.load() : 0.0;
+
+    // Percentiles, nearest-rank (rank = ceil(P*N)). The old code used
+    // totalCount/100 as the rank, which is 0 for sessions under 100 frames
+    // — p1Fps read 0 for every short session.
+    auto percentile = [&](double p) -> double {
+      if (samples == 0) return 0.0;
+      uint64_t rank = static_cast<uint64_t>(std::ceil(p * static_cast<double>(samples)));
+      if (rank < 1) rank = 1;
       uint64_t accum = 0;
       for (uint32_t bin = 0; bin < 25; bin++) {
-        accum += s_fpsHistogram[bin];
-        if (accum >= p1Threshold) {
-          p1Fps = static_cast<double>(bin * 5 + 2); // mid of bin
-          break;
-        }
+        accum += s_fpsHistogram[bin].load();
+        if (accum >= rank)
+          return static_cast<double>(bin * 5 + 2); // mid of bin
       }
-    }
+      return 120.0;
+    };
+    double p1Fps  = percentile(0.01);
+    double p50Fps = percentile(0.50);
 
-    // Build JSON report
+    // Governor/draw telemetry — only accumulated (and only reported) when
+    // vegas.reportTelemetry / VEGAS_REPORT_TELEMETRY=1 was set at begin.
+    bool     telemetry     = s_reportTelemetry.load();
+    uint64_t totalDraws    = s_sessionDraws.load();
+    uint64_t totalFlushes  = s_sessionFlushes.load();
+    double   avgDraws      = (frames > 0)
+      ? static_cast<double>(totalDraws) / static_cast<double>(frames) : 0.0;
+    double   flushesPerFrame = (frames > 0)
+      ? static_cast<double>(totalFlushes) / static_cast<double>(frames) : 0.0;
+
+    // Build JSON report (schema v2: adds maxFps/p50Fps, the gameplay-derived
+    // average, and the gated drawProfile + governor sections)
     std::ostringstream json;
     json << "{\n";
-    json << "  \"version\": 1,\n";
+    json << "  \"version\": 2,\n";
     json << "  \"game\": \"" << s_gameName << "\",\n";
     json << "  \"dxvk\": \"" << VEGAS_VERSION << "\",\n";
     json << "  \"device\": {\n";
@@ -4558,15 +4740,36 @@ namespace dxvk {
     json << "  },\n";
     json << "  \"session\": {\n";
     json << "    \"durationSec\": " << durationSec << ",\n";
-    json << "    \"totalFrames\": " << s_sessionFrames << ",\n";
+    json << "    \"totalFrames\": " << frames << ",\n";
+    json << "    \"samples\": " << samples << ",\n";
     json << "    \"avgFps\": " << avgFps << ",\n";
-    json << "    \"minFps\": " << s_minFps << ",\n";
+    json << "    \"minFps\": " << minFps << ",\n";
+    json << "    \"maxFps\": " << maxFps << ",\n";
     json << "    \"p1Fps\": " << p1Fps << ",\n";
-    json << "    \"crashed\": " << (s_sessionCrashed ? "true" : "false") << "\n";
+    json << "    \"p50Fps\": " << p50Fps << ",\n";
+    json << "    \"crashed\": " << (s_sessionCrashed.load() ? "true" : "false") << "\n";
     json << "  },\n";
+    if (telemetry) {
+      json << "  \"drawProfile\": {\n";
+      json << "    \"totalDraws\": " << totalDraws << ",\n";
+      json << "    \"avgDrawsPerFrame\": " << avgDraws << ",\n";
+      json << "    \"maxDrawsPerFrame\": " << s_maxDrawsFrame.load() << "\n";
+      json << "  },\n";
+      json << "  \"governor\": {\n";
+      json << "    \"enabled\": " << (s_enabled ? "true" : "false") << ",\n";
+      json << "    \"tier\": " << s_tier << ",\n";
+      json << "    \"drawThreshold\": " << s_drawThreshold.load() << ",\n";
+      json << "    \"targetFlushesPerFrame\": " << s_gov.targetFlushesPerFrame.load() << ",\n";
+      json << "    \"maxBatchCap\": " << s_gov.dynamicMaxBatchCap.load() << ",\n";
+      json << "    \"floorMinimumCap\": " << s_gov.floorMinimumCap << ",\n";
+      json << "    \"midFrameFlushes\": " << totalFlushes << ",\n";
+      json << "    \"midFrameFlushesPerFrame\": " << flushesPerFrame << ",\n";
+      json << "    \"midFrameFlushesMaxPerFrame\": " << s_maxFlushesFrame.load() << "\n";
+      json << "  },\n";
+    }
     json << "  \"config\": {\n";
     json << "    \"vegasEnabled\": " << (s_enabled ? "true" : "false") << ",\n";
-    json << "    \"drawThreshold\": " << s_drawThreshold << ",\n";
+    json << "    \"drawThreshold\": " << s_drawThreshold.load() << ",\n";
     json << "    \"bindSkip\": " << (s_bindSkipEnabled ? "true" : "false") << "\n";
     json << "  },\n";
     json << "  \"rating\": null\n";
@@ -4592,13 +4795,32 @@ namespace dxvk {
     issue << "- **Tier**: " << s_tier << "\n\n";
     issue << "### Session\n";
     issue << "- **Duration**: " << durationSec << "s\n";
-    issue << "- **Frames**: " << s_sessionFrames << "\n";
+    issue << "- **Frames**: " << frames << "\n";
     issue << "- **Avg FPS**: " << avgFps << "\n";
+    issue << "- **Min FPS**: " << minFps << "\n";
+    issue << "- **Max FPS**: " << maxFps << "\n";
     issue << "- **P1 FPS**: " << p1Fps << "\n";
-    issue << "- **Crashed**: " << (s_sessionCrashed ? "Yes" : "No") << "\n\n";
-    issue << "### Config\n";
-    issue << "- **VEGAS enabled**: " << (s_enabled ? "Yes" : "No") << "\n";
-    issue << "- **Draw threshold**: " << s_drawThreshold << "\n\n";
+    issue << "- **P50 FPS**: " << p50Fps << "\n";
+    issue << "- **Crashed**: " << (s_sessionCrashed.load() ? "Yes" : "No") << "\n\n";
+    if (telemetry) {
+      issue << "### Draw profile\n";
+      issue << "- **Total draws**: " << totalDraws << "\n";
+      issue << "- **Avg draws/frame**: " << avgDraws << "\n";
+      issue << "- **Max draws/frame**: " << s_maxDrawsFrame.load() << "\n\n";
+      issue << "### Governor\n";
+      issue << "- **VEGAS enabled**: " << (s_enabled ? "Yes" : "No") << "\n";
+      issue << "- **Tier**: " << s_tier << "\n";
+      issue << "- **Draw threshold**: " << s_drawThreshold.load() << "\n";
+      issue << "- **Target flushes/frame**: " << s_gov.targetFlushesPerFrame.load() << "\n";
+      issue << "- **Max batch cap**: " << s_gov.dynamicMaxBatchCap.load() << "\n";
+      issue << "- **Mid-frame flushes (total / avg per frame / peak)**: "
+            << totalFlushes << " / " << flushesPerFrame << " / "
+            << s_maxFlushesFrame.load() << "\n\n";
+    } else {
+      issue << "### Config\n";
+      issue << "- **VEGAS enabled**: " << (s_enabled ? "Yes" : "No") << "\n";
+      issue << "- **Draw threshold**: " << s_drawThreshold.load() << "\n\n";
+    }
     issue << "---\n\n";
     issue << "*How was your experience?*  \n";
     issue << "- [ ] Great — smooth, no issues\n";
@@ -4624,9 +4846,12 @@ namespace dxvk {
     }
 
     Logger::info(str::format(
-        "Vegas: session ended (frames=", s_sessionFrames,
+        "Vegas: session ended (frames=", frames,
         " avgFps=", avgFps,
-        " crashed=", s_sessionCrashed ? "true" : "false",
+        " minFps=", minFps,
+        " p1Fps=", p1Fps,
+        " telemetry=", telemetry ? "true" : "false",
+        " crashed=", s_sessionCrashed.load() ? "true" : "false",
         " report=", s_reportPath));
   }
 

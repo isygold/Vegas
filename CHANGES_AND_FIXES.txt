@@ -572,3 +572,235 @@ ROLLBACK GUIDE
     D3D9 games (Source engine, ID Tech, etc.) now get proper
     session tracking — frame count, FPS histogram, and
     duration in vegas-*.report.json.
+
+
+═══════════════════════════════════════════════════════════
+  APPENDIX — GOVERNOR CLOSED-LOOP FIXES
+  Branch: 2.7.4-beta_2 (off release-v2.4.1)
+═══════════════════════════════════════════════════════════
+
+┌─────────────────────────────────────────────────────────────┐
+│  9. GOVERNOR CLOSED-LOOP FIXES  —  Autonomous Governor      │
+└─────────────────────────────────────────────────────────────┘
+
+ 9a. D3D9 present path never fed the GPU-load sensor
+ ────────────────────────────────────────────────────────
+  Problem:
+    updateRealGpuLoad() was called only from the D3D11
+    present path. On D3D9 (TR13, Source/ID-Tech titles —
+    the majority Winlator path) realGpuLoadEMA stayed 0,
+    so the "increase flushes" branch of updateFrameTiming
+    (needs EMA > 0.55) was unreachable while the decrement
+    branches needed no sensor. targetFlushes ratcheted down
+    to 1, atomicSplitActive went false, and the threshold
+    became the whole frame's draw count — mid-frame TBDR
+    splitting (the governor's entire purpose) was
+    permanently disabled.
+  Fix:
+    - d3d9_swapchain now samples GpuIdleTicks into
+      m_prevGpuIdleTicks and feeds Vegas::updateRealGpuLoad
+      every Present, same scheme as D3D11.
+    - updateFrameTiming falls back to the frame-time
+      estimate when the sensor was never fed (EMA == 0),
+      so no path can lose the increase channel again.
+
+ 9b. D3D9 end-of-frame cleanup ran once per vsync repetition
+ ────────────────────────────────────────────────────────
+  Problem:
+    endOfFrameCleanup() sat at the end of SubmitPresent(),
+    which is called once per repetition of the
+    "i < SyncInterval || i < 1" present loop. With
+    SyncInterval >= 2 (30 fps — the common mobile setting)
+    it ran twice per present: the second pass zeroed
+    previousFrameDrawCount and wrote 0 into the rolling
+    window, so calculateThreshold saw predicted=0 and
+    pinned the threshold to the floor for the rest of the
+    session.
+  Fix:
+    Cleanup moved to the end of
+    D3D9SwapChainEx::PresentImage(), after the loop — one
+    call per present, matching D3D11.
+
+ 9c. floorMinimumCap swallowed the proportional control
+ ────────────────────────────────────────────────────────
+  Problem:
+    Every calculateThreshold branch clamped the batch with
+    max(floorMinimumCap=600, ...). With 600 as the minimum
+    batch, targetFlushes 2..32 produced identical output
+    for every scene under ~1200 predicted draws: the
+    threshold was always exactly 600 (or `predicted`).
+    The 32-position actuator, the EMA smoothing and the
+    cooldown controlled one binary bit (atomic vs 600).
+  Fix:
+    floorMinimumCap is now strictly a NO-SPLIT floor:
+    frames predicted <= 600 draws render as a single
+    submission (unchanged TR13-validated behavior). When
+    splitting, the batch is predicted/targetFlushes clamped
+    from below by kMaxSplitsPerFrame (predicted/8 — keeps
+    the flush count under the ~8/frame Adreno 610 Turnip
+    state limit) and kMinSplitDraws (32 — no
+    flush-per-draw storms on mis-predicted frames).
+    tf=8/pred=1000 → 125; tf=2/pred=1000 → 500.
+  Also:
+    First frames (previousFrameDrawCount == 0) now keep the
+    baked tier/game-preset seed threshold instead of
+    deriving a batch from predicted=0.
+
+ 9d. Governor state was unsynchronized global state
+ ────────────────────────────────────────────────────────
+  Problem:
+    s_gov scalars are mutated from every DxvkContext thread
+    (immediate, deferred, CS-thread primary) while the
+    Present thread rewrites them — plain uint32_t counters
+    shared across threads. Lost increments cause missed
+    splits or phantom flush storms; stale reads cause the
+    same. (The context-local m_drawsSinceSubmit was already
+    atomic — the Vegas path bypassed that safety.)
+  Fix:
+    VegasGovernorState scalars (and s_drawThreshold, plus
+    the HUD metric statics written on Present and read from
+    the CS thread) are now std::atomic with relaxed
+    ordering; s_ftHistory stays plain (display-only). The
+    rolling-window bookkeeping is Present-thread-only and
+    stays plain, with windowIndex widened to uint32_t so
+    the %120 window no longer holds up to 256-frame-old
+    samples after the old uint8_t wrap. updateRealGpuLoad's
+    accumulators are thread_local (were shared statics that
+    also survived swapchain teardown).
+
+ 9e. Early returns skipped endOfFrameCleanup
+ ────────────────────────────────────────────────────────
+  Problem:
+    D3D11SwapChain::PresentImage returned DXGI_STATUS_
+    OCCLUDED from inside the present/recreate loop before
+    the trailing cleanup, and the Present() catch path
+    skipped it too. After an alt-tab the per-frame counters
+    accumulated, tripping the recordDrawCall shock absorber
+    and inflating the predictor on the next visible frame.
+  Fix:
+    Both early exits now run endOfFrameCleanup() before
+    returning.
+
+ 9f. DXGI governor block was dead code (per-DLL statics)
+ ────────────────────────────────────────────────────────
+  Problem:
+    DxgiSwapChain::Present ran updateFrameTiming /
+    calculateThreshold / endOfFrameCleanup / pushMetrics
+    under its own per-DLL copy of Vegas::isEnabled(). The
+    dxvk core is linked into d3d9.dll/d3d11.dll/dxgi.dll
+    separately and initializeProfile() only runs in the DLL
+    hosting the game's contexts, so for every D3D9/D3D11
+    game this copy is false and the block never ran; if a
+    DXGI-native device path ever initialized it, it would
+    have been a second, independent governor on a different
+    state object than the draw hooks use.
+  Fix:
+    Block removed, with a comment explaining why. The
+    wrapped D3D11SwapChain::PresentImage owns the single
+    live governor loop (same arrangement as framegen).
+
+ 9g. HUD performance-state colors were dead
+ ────────────────────────────────────────────────────────
+  Problem:
+    Every swapchain called pushMetrics(..., Normal, ...) —
+    analyzePerformance() / getGraphColor() were never
+    invoked, so the green/yellow/orange/red states never
+    changed regardless of governor state.
+  Fix:
+    D3D11 and D3D9 present paths now compute the state via
+    analyzePerformance() anchored to the governor's own
+    60/30 fps target (smoothFrameTimeMs > 28ms → 33.3ms).
+
+ 9h. First-frame EMA corruption (D3D9/DXGI)
+ ────────────────────────────────────────────────────────
+  Problem:
+    m_lastPresentTime was epoch-initialized and unguarded
+    on the D3D9/DXGI paths (D3D11 guarded it): the first
+    Present computed a "frameTime" of milliseconds-since-
+    boot, corrupting the EMA and draw-load metric for
+    several frames.
+  Fix:
+    D3D9 now has the same first-frame epoch guard as D3D11.
+
+ 9i. Non-Adreno force-enable misclassification
+ ────────────────────────────────────────────────────────
+  Problem:
+    classifyAdrenoTier() parsed the first number in the
+    device name regardless of vendor, so forcing VEGAS on
+    (dxvk.enableStarProfile = True) a non-Adreno GPU
+    classified e.g. "Mali-G52" as 52 → gen 0 → Tier 1.
+  Fix:
+    Names without an "adreno" token now fall back to the
+    mid tier.
+
+
+═══════════════════════════════════════════════════════════
+  APPENDIX — SESSION REPORT SYSTEM UPDATE
+  Branch: 2.7.4-beta_2 (off release-v2.4.1)
+═══════════════════════════════════════════════════════════
+
+┌─────────────────────────────────────────────────────────────┐
+│  10. SESSION REPORT SYSTEM  —  Observability                │
+└─────────────────────────────────────────────────────────────┘
+
+ 10a. FPS statistics were wrong on both APIs
+ ────────────────────────────────────────────────────────
+  Problem:
+    - vsync repetitions counted as frames: with SyncInterval >= 2
+      (30 fps — the common mobile cap) totalFrames/avgFps ran ~2x
+      high, and the second repetition's sub-millisecond "frame
+      time" fed a bogus maxFps into the histogram.
+    - D3D9 double-counted on top of that: a direct onPresent()
+      call sat at the top of D3D9SwapChainEx::PresentImage while
+      D3D9's SubmitPresent also reaches DxvkDevice::presentImage
+      (despite what an older note in this file claims).
+    - alt-tab / pause gaps counted as frames: a 30-second window
+      switch drove minFps to ~0 and stuffed histogram bin 0, so
+      the report's stutter numbers were meaningless after every
+      alt-tab.
+    - p1Fps used totalCount/100 as the percentile rank — 0 for
+      every session under 100 frames, so p1Fps read 0.
+    - avgFps was frames/wall-time, including the gaps above.
+  Fix:
+    - onPresent(isRealFrame): the device passes (frameId != 0) —
+      frameId 0 marks a repetition on every swapchain's submit
+      path. The duplicate D3D9 call was removed.
+    - Frame-time sampling: gaps over 1 s are skipped (not
+      gameplay), real stutters still register parked at a 2 FPS
+      floor so one bad frame cannot dominate the minimum.
+    - avgFps is computed from the sampled frame times (gameplay
+      average); min/max only reported when samples exist.
+    - Percentiles use nearest-rank (rank = ceil(P*N)); p50 added.
+
+ 10b. report.json schema v2 + gated governor/draw telemetry
+ ────────────────────────────────────────────────────────
+  New report content:
+    session: + samples, maxFps, p50Fps
+    drawProfile (gated): totalDraws, avgDrawsPerFrame,
+      maxDrawsPerFrame
+    governor (gated): enabled, tier, final drawThreshold,
+      targetFlushesPerFrame, maxBatchCap, floorMinimumCap,
+      midFrameFlushes (total / per-frame / peak)
+    issue.md gets the same lines for paste-ready reports.
+  Gate (both OFF by default — zero accumulation when off):
+    vegas.reportTelemetry = true      (config key)
+    VEGAS_REPORT_TELEMETRY = 1        (env var, OR-combined —
+                                       same pattern as
+                                       vegas.profileDraws)
+  Counters are read in onPresent, which runs inside the submit
+  path ahead of the swapchain's endOfFrameCleanup — so the
+  per-frame draw/flush counters are still live at that point.
+
+ 10c. Report master switch + thread-safe session state
+ ────────────────────────────────────────────────────────
+  vegas.sessionReport = False disables the whole system: no
+    report.json/issue.md, no crash marker, no session bookkeeping.
+    (Auto/True = write, default.)
+  Session scalars (frames, histogram, min/max, draws, flushes,
+  telemetry counters) are std::atomic — onPresent runs on the
+  CS thread inside the submit path, endSession reads at device
+  teardown.
+  The crash marker now records the pid: a marker from THIS pid
+    (device re-created) is not flagged as a crash; a marker from
+    any other pid means the previous process died unclean.
+  Removed the dead s_frameDrawCount static.

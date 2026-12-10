@@ -30,6 +30,8 @@ namespace dxvk {
     vegasEnableUpscaler = config.getOption<Tristate>("vegas.enableUpscaler",     Tristate::Auto);
     vegasProfileDraws   = config.getOption<bool>    ("vegas.profileDraws",       false);
     vegasTelemetry      = config.getOption<bool>    ("vegas.telemetry",          false);
+    vegasReportTelemetry = config.getOption<bool>   ("vegas.reportTelemetry",    false);
+    vegasSessionReport  = config.getOption<Tristate>("vegas.sessionReport",      Tristate::Auto);
 
   }
 

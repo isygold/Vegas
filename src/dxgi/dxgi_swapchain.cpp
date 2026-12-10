@@ -352,34 +352,20 @@ namespace dxvk {
       std::lock_guard<dxvk::mutex> lockBuf(m_lockBuffer);
 
       // === VEGAS ===
-      if (Vegas::isEnabled()) {
-        auto now = std::chrono::steady_clock::now();
-        float frameTime = std::chrono::duration_cast<
-          std::chrono::duration<float, std::milli>>(
-            now - m_lastPresentTime).count();
-        m_lastPresentTime = now;
-        float gpuLoad = (frameTime > 0.001f)
-          ? std::min(frameTime / 16.667f, 1.0f) : 0.0f;
-        Vegas::updateFrameTiming(gpuLoad, frameTime);
-        Vegas::calculateThreshold();
-
-        // Vegas: framegen eligibility for this frame. NOTE: dispatch
-        // happens downstream in the wrapped D3D11SwapChain::PresentImage
-        // (the live presenter path) — never dispatch here or FG would
-        // run twice per frame. This flag only keeps metrics truthful.
-        bool frameGenReady = Vegas::isFrameGenReady()
-          && Vegas::needsFrameGen(frameTime, Vegas::getTier());
-
-        Vegas::pushMetrics(gpuLoad, frameTime,
-          VegasPerformanceState::Normal,
-          Vegas::isFsrActive(), frameGenReady);
-      }
+      // NOTE: no governor work in here on purpose. The governor block that
+      // used to live in this function (updateFrameTiming / calculateThreshold
+      // / endOfFrameCleanup / pushMetrics) was dead code: the dxvk core is
+      // linked into d3d9.dll / d3d11.dll / dxgi.dll separately, so each DLL
+      // has its own Vegas::s_gov / s_enabled, and initializeProfile() only
+      // runs in the DLL hosting the game's contexts. For every D3D9/D3D11
+      // game isEnabled() is false in THIS copy, so none of it ever ran; had
+      // it run (e.g. a DXGI-native device path) it would have been a second,
+      // independent governor ticking on a different state object than the
+      // one the draw hooks use. Framegen dispatch stays metrics-only for the
+      // same reason — the wrapped D3D11SwapChain::PresentImage is the live
+      // presenter path and owns the single governor loop.
       // === END VEGAS ===
       hr = m_presenter->Present(SyncInterval, PresentFlags, nullptr);
-
-      // Vegas: end-of-frame governor cleanup
-      if (Vegas::isEnabled())
-        Vegas::endOfFrameCleanup();
     }
 
     if (PresentFlags & DXGI_PRESENT_TEST)

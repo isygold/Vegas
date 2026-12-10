@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -16,46 +17,61 @@ namespace dxvk {
    * Self-contained state for the closed-loop adaptive governor.
    * Updated by UpdateFrameTiming / CalculateThreshold / EndOfFrameCleanup
    * called from the swapchain Present path.
+   *
+   * Threading: the accumulate-and-check hooks (recordDrawCall / shouldFlush /
+   * onCommandListFlush) run on every DxvkContext thread — immediate,
+   * deferred and the CS-thread primary context — while the tuning hooks
+   * (updateFrameTiming / calculateThreshold / endOfFrameCleanup) run on the
+   * Present thread. Every scalar crossed by that boundary is therefore
+   * atomic (relaxed ordering — the values are telemetry/control hints, and
+   * the draw path only needs a fresh-enough read). Rolling-window bookkeeping
+   * is Present-thread-only and stays plain.
    */
   struct VegasGovernorState {
     // Frame accumulators
-    uint32_t frameDrawCount = 0;
-    uint32_t previousFrameDrawCount = 0;
-    uint32_t drawThreshold = 100;
-    uint32_t targetFlushesPerFrame = 4;
+    std::atomic<uint32_t> frameDrawCount{0};
+    std::atomic<uint32_t> previousFrameDrawCount{0};
+    std::atomic<uint32_t> drawThreshold{100};
+    std::atomic<uint32_t> targetFlushesPerFrame{4};
 
     // Timing state
-    float smoothFrameTimeMs = 0.0f;
-    float ftRatio = 0.0f;
+    std::atomic<float> smoothFrameTimeMs{0.0f};
+    std::atomic<float> ftRatio{0.0f};
 
     // Self-calibrating cap state
-    uint32_t rollingMaxDraws = 0;
-    uint32_t rollingMinDraws = UINT32_MAX;
-    float    rollingVarianceRatio = 0.0f;
-    uint32_t dynamicMaxBatchCap = 2048;
-    // floorMinimumCap = tile-overflow safety line (draws per render pass).
+    std::atomic<uint32_t> rollingMaxDraws{0};
+    std::atomic<uint32_t> rollingMinDraws{UINT32_MAX};
+    std::atomic<float>    rollingVarianceRatio{0.0f};
+    std::atomic<uint32_t> dynamicMaxBatchCap{2048};
+    // floorMinimumCap = no-split safety line (predicted draws per frame).
     // TR13-validated on Adreno 610: 0 flushes/frame was clean except for
     // geometry disappearing on 1000+ draw single passes (tile buffer
     // overflow); 8-14 flushes/frame broke Turnip text/state. 600 sits
     // between: frames <=600 draws never split (0 flushes), heavier frames
     // split into <=600-draw passes (1-2 flushes max) — under the ~8
     // flush/frame Turnip limit, under the ~1000 draw/pass overflow line.
-    uint32_t floorMinimumCap = 600;
+    // NOTE: this is a no-split floor, NOT a minimum batch size — a 600 batch
+    // minimum made targetFlushesPerFrame 2..32 indistinguishable (the
+    // threshold was pinned to 600 for every scene under ~1200 predicted
+    // draws). Splitting now uses kMaxSplitsPerFrame / kMinSplitDraws in
+    // calculateThreshold(), so the governor can command finer batches on
+    // heavy frames while never exceeding ~8 flushes/frame.
+    uint32_t floorMinimumCap = 600;  // const after init — Present-thread only
 
     // Draw-load density metric (draws/ms, EMA-smoothed)
     // Replaces the broken gpuLoad sensor under Wine.
-    float drawLoadEMA = 0.0f;
+    std::atomic<float> drawLoadEMA{0.0f};
 
     // Real GPU load from device GpuIdleTicks (0.0–1.0, EMA-smoothed)
-    float realGpuLoadEMA = 0.0f;
+    std::atomic<float> realGpuLoadEMA{0.0f};
 
     // Atomic-split hysteresis state
-    bool     atomicSplitActive = false;
+    std::atomic<bool>     atomicSplitActive{false};
 
     // Telemetry
-    uint32_t actualFlushesThisFrame = 0;
-    uint32_t maxPassDraws = 0;  // peak draw count at flush check (pass-size proxy)
-    uint64_t frameCounter = 0;
+    std::atomic<uint32_t> actualFlushesThisFrame{0};
+    std::atomic<uint32_t> maxPassDraws{0};  // peak draw count at flush check (pass-size proxy)
+    std::atomic<uint64_t> frameCounter{0};
 
     // Draws since last command-list flush (ALL draw types, direct + indirect).
     // This is the threshold counter: incremented in recordDrawCall(), reset
@@ -63,12 +79,16 @@ namespace dxvk {
     // Must NOT be frameDrawCount — that only resets per frame, which caused
     // a flush storm once the threshold was crossed mid-frame (v4.2.3 bug:
     // 46 flushes on a 645-draw frame).
-    uint32_t submissionDrawCount = 0;
+    std::atomic<uint32_t> submissionDrawCount{0};
 
-    // Rolling window data
+    // Rolling window data (Present thread only)
     std::array<uint32_t, 120> drawHistoryWindow{};
-    uint8_t windowIndex = 0;
-    uint8_t windowScanCounter = 0;
+    // uint32_t so the % 120 index cannot wrap the window early: with the
+    // old uint8_t the index wrapped at 256 frames and slots kept holding up
+    // to 256-frame-old samples, skewing rollingMaxDraws (and therefore the
+    // self-calibrating cap) for the rest of the session.
+    uint32_t windowIndex = 0;
+    uint32_t windowScanCounter = 0;
   };
   class Config; // fwd decl for Config-based overloads
   enum class Tristate : int32_t; // fwd decl for shouldUpscale()
@@ -235,7 +255,7 @@ namespace dxvk {
     /// Generates interpolated frame between current and saved previous.
     /// Returns true when the Frame Generator has a valid VkDevice/VkQueue
     /// and can actually dispatch. Callers should check this before entering
-    /// the FG evaluation path (analyzePerformance, tuneThreshold, needsFrameGen)
+    /// the FG evaluation path (analyzePerformance, updateFrameTiming, calculateThreshold, needsFrameGen)
     /// to avoid wasting CPU cycles on logging and threshold tuning that
     /// cannot be acted upon.
     static bool isFrameGenReady();
@@ -346,7 +366,9 @@ namespace dxvk {
     static bool                s_bindSkipEnabled;
     static bool                s_useFastPath;
     static uint32_t            s_tier;
-    static uint32_t            s_drawThreshold;
+    // Read per-draw by shouldFlush() on every context thread while the
+    // Present thread rewrites it in calculateThreshold() — atomic.
+    static std::atomic<uint32_t> s_drawThreshold;
     static uint32_t            s_haaeThreshold;
 
     // Vulkan state (opaque handles, defined in .cpp with full DXVK includes)
@@ -412,20 +434,23 @@ namespace dxvk {
     static uint32_t            s_fgMotionH;           ///< motion buffer height (blocks)
 
     // ---- VegasHud metrics (updated by pushMetrics()) ----
+    // Written on the Present thread, read by the HUD on the CS thread —
+    // the scalars are atomic for the same reason the governor state is.
+    // s_ftHistory is display-only history; a torn float read can at worst
+    // show one stale sample, so it stays plain.
     static constexpr uint32_t  FT_HISTORY_SIZE = 60;
     static float               s_ftHistory[FT_HISTORY_SIZE];
-    static uint32_t            s_ftHead;
-    static float               s_lastGpuLoad;
-    static VegasPerformanceState s_lastPerfState;
-    static float               s_lastFrameTime;
-    static bool                s_fsrActive;
+    static std::atomic<uint32_t> s_ftHead;
+    static std::atomic<float>    s_lastGpuLoad;
+    static std::atomic<VegasPerformanceState> s_lastPerfState;
+    static std::atomic<float>    s_lastFrameTime;
+    static std::atomic<bool>     s_fsrActive;
 
     // ---- Draw count histogram (per-frame count, circular history, CSV dump) ----
     static constexpr uint32_t  DRAW_HISTORY_SIZE = 60;
     static uint32_t            s_drawHistory[DRAW_HISTORY_SIZE];
     static float               s_drawFtHistory[DRAW_HISTORY_SIZE]; ///< frame time (ms) per draw-history slot → fps in CSV
     static uint32_t            s_drawHead;
-    static uint32_t            s_frameDrawCount;
     static uint32_t            s_dumpCounter;
     static bool                s_profileActive;
     static uint64_t            s_profileFrame;
@@ -452,20 +477,36 @@ namespace dxvk {
     static uint64_t            s_fsrAsyncCmdPool; ///< VkCommandPool (persistent, for async FSR submits)
     static uint64_t            s_fsrAsyncCmdBuf;  ///< VkCommandBuffer (persistent, for async FSR submits)
 
-    static bool                s_fgActive;
+    static std::atomic<bool>   s_fgActive;
 
     // ---- Session report state ----
+    // Written on the present/CS thread, read at device teardown — the
+    // scalars are atomic for the same reason the governor state is.
     static bool                s_sessionActive;     ///< true between beginSession/endSession
-    static bool                s_sessionCrashed;    ///< true if marker found at start (prior crash)
-    static uint64_t            s_sessionFrames;     ///< total frames this session
-    static uint32_t            s_fpsHistogram[25];  ///< 25-bin FPS histogram (0-120+, 5 FPS/bin)
-    static double              s_minFps;            ///< minimum instant FPS this session
-    static int64_t             s_sessionStartNs;    ///< steady_clock start in ns
-    static int64_t             s_lastPresentNs;     ///< last Present timestamp in ns
+    static std::atomic<bool>   s_sessionCrashed;    ///< true if marker found at start (prior crash)
+    static std::atomic<uint64_t> s_sessionFrames;   ///< total (non-repeat) frames this session
+    static std::atomic<uint32_t> s_fpsHistogram[25];///< 25-bin FPS histogram (0-120+, 5 FPS/bin)
+    static std::atomic<double> s_minFps;            ///< minimum instant FPS this session
+    static std::atomic<double> s_sessionMaxFps;     ///< maximum instant FPS this session
+    static std::atomic<uint64_t> s_sessionSamples;  ///< frame-time samples that fed the stats
+    static std::atomic<int64_t>  s_sampleTimeNs;    ///< sum of sampled frame times (ns) → gameplay avg
+    static std::atomic<int64_t> s_sessionStartNs;   ///< steady_clock start in ns
+    static std::atomic<int64_t> s_lastPresentNs;    ///< last Present timestamp in ns
     static std::string         s_markerPath;        ///< path to crash marker file
     static std::string         s_reportPath;        ///< path to report.json
     static std::string         s_issuePath;         ///< path to issue.md
     static std::string         s_gameName;          ///< sanitized game exe name
+
+    // ---- Governor/draw telemetry for the session report ----
+    // Gated by vegas.reportTelemetry (config) OR VEGAS_REPORT_TELEMETRY=1
+    // (env), same pattern as vegas.profileDraws / vegas.telemetry. OFF by
+    // default: no counters are accumulated and the report sections are not
+    // written. Set at beginSession() from the device options.
+    static std::atomic<bool>   s_reportTelemetry;
+    static std::atomic<uint64_t> s_sessionDraws;    ///< total draw calls this session
+    static std::atomic<uint64_t> s_sessionFlushes;  ///< total mid-frame governor flushes
+    static std::atomic<uint32_t> s_maxDrawsFrame;   ///< peak draws in a single frame
+    static std::atomic<uint32_t> s_maxFlushesFrame; ///< peak mid-frame flushes in a single frame
 
     /// Ensure the intermediate FSR image (s_fsrInterImage) exists and is
     /// large enough for the given extent. Recreates if dimensions changed.
@@ -478,15 +519,20 @@ namespace dxvk {
 
     /// Begin a session: write crash marker, detect prior crash.
     /// Auto-called from DxvkDevice constructor.
-    static void beginSession();
+    /// \param [in] reportEnabled  false → no marker, no report (vegas.sessionReport = False)
+    /// \param [in] telemetryEnabled  true → accumulate governor/draw counters for
+    ///                    the report (vegas.reportTelemetry / VEGAS_REPORT_TELEMETRY=1)
+    static void beginSession(bool reportEnabled, bool telemetryEnabled);
 
     /// End a session: write report.json + issue.md, clean up marker.
     /// Auto-called from DxvkDevice destructor.
     static void endSession();
 
     /// Called once per Present: counts frames and tracks FPS histogram.
-    /// Auto-called from device presentImage.
-    static void onPresent();
+    /// Auto-called from device presentImage with isRealFrame = (frameId != 0)
+    /// — frameId 0 marks a vsync repetition, which must not count as a frame.
+    /// \param [in] isRealFrame  false on repeat presents (SyncInterval >= 2)
+    static void onPresent(bool isRealFrame);
 
     /// Sanitize an exe name to a safe filename fragment (no .exe, alnum only).
     static std::string sanitizeGameName(const std::string& exeName);

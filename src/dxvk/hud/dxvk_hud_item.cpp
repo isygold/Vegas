@@ -858,11 +858,11 @@ namespace dxvk::hud {
     const auto& gov = Vegas::s_gov;
 
     m_vegasString = str::format(
-      "Vegas: GPU=", uint32_t(gov.realGpuLoadEMA * 100.0f), "%",
-      " cap=", gov.dynamicMaxBatchCap,
-      " thr=", gov.drawThreshold,
-      " flush=", gov.targetFlushesPerFrame,
-      " draw=", uint32_t(gov.drawLoadEMA));
+      "Vegas: GPU=", uint32_t(gov.realGpuLoadEMA.load() * 100.0f), "%",
+      " cap=", gov.dynamicMaxBatchCap.load(),
+      " thr=", gov.drawThreshold.load(),
+      " flush=", gov.targetFlushesPerFrame.load(),
+      " draw=", uint32_t(gov.drawLoadEMA.load()));
   }
 
 
